@@ -1,0 +1,1026 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<title>WICK — a maze in the dark</title>
+<style>
+  html, body { margin:0; padding:0; height:100%; background:#06070c; overflow:hidden;
+    font-family: Georgia, "Times New Roman", serif; color:#e8dfc9;
+    -webkit-user-select:none; user-select:none; touch-action:none; }
+  #game { position:fixed; inset:0; display:block; }
+  .btn { position:fixed; z-index:5; background:rgba(16,15,20,.82); color:#e8dfc9;
+    border:1px solid #6b5a3e; border-radius:3px; padding:8px 14px; cursor:pointer;
+    font-family:"Courier New", monospace; font-size:13px; letter-spacing:2px; }
+  .btn:hover { background:rgba(46,38,24,.9); border-color:#c9a45c; }
+  #btn-sound { top:12px; right:12px; }
+  #btn-pause { top:12px; right:118px; }
+  #btn-start { left:50%; top:64%; transform:translate(-50%,-50%); padding:14px 44px;
+    font-size:17px; letter-spacing:5px; border-color:#c9a45c; color:#f3e5bd;
+    background:rgba(38,29,16,.88); display:none; }
+  #btn-next  { left:50%; top:66%; transform:translate(-50%,-50%); padding:13px 38px;
+    font-size:15px; letter-spacing:4px; border-color:#c9a45c; color:#f3e5bd;
+    background:rgba(38,29,16,.88); display:none; }
+</style>
+</head>
+<body>
+<canvas id="game"></canvas>
+<button class="btn" id="btn-pause">PAUSE</button>
+<button class="btn" id="btn-sound">SOUND ON</button>
+<button class="btn" id="btn-start">LIGHT THE WICK</button>
+<button class="btn" id="btn-next">DEEPER</button>
+<script>
+"use strict";
+/* WICK — a maze in the dark.
+   You carry one small lamp. The walls move while you walk.
+   Find the pale-gold door before the dark learns your route by heart.
+   Controls: WASD / arrows, hold mouse to walk toward it, drag on touch.
+   P or Esc pause, R restart level, M mute, F fullscreen. */
+
+// ---------- seeded random ----------
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return function () {
+    a |= 0; a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const params = new URLSearchParams(location.search);
+const BASE_SEED = (parseInt(params.get("seed") || "7", 10) || 7) >>> 0;
+const SHOT = params.get("shot") || "";
+
+// ---------- maze ----------
+// Each cell: walls [N,E,S,W] booleans. Recursive-backtracker perfect maze,
+// then a few loops knocked through so a shifted wall can reroute you.
+function generateMaze(cols, rows, rng) {
+  const cells = [];
+  for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++)
+    cells.push({ x, y, walls: [true, true, true, true], seen: false });
+  const at = (x, y) => (x < 0 || y < 0 || x >= cols || y >= rows) ? null : cells[y * cols + x];
+  const DIRS = [[0, -1, 0, 2], [1, 0, 1, 3], [0, 1, 2, 0], [-1, 0, 3, 1]];
+  const stack = [at(0, rows - 1)];
+  stack[0].seen = true;
+  while (stack.length) {
+    const cur = stack[stack.length - 1];
+    const opts = [];
+    for (const [dx, dy, w, ow] of DIRS) {
+      const n = at(cur.x + dx, cur.y + dy);
+      if (n && !n.seen) opts.push([n, w, ow]);
+    }
+    if (!opts.length) { stack.pop(); continue; }
+    const [next, w, ow] = opts[(rng() * opts.length) | 0];
+    cur.walls[w] = false; next.walls[ow] = false; next.seen = true;
+    stack.push(next);
+  }
+  // knock through ~7% of remaining interior walls: loops give the
+  // shifting-wall mechanic somewhere to reroute you instead of trapping you
+  for (const c of cells) {
+    for (const [dx, dy, w, ow] of [[1, 0, 1, 3], [0, 1, 2, 0]]) {
+      const n = at(c.x + dx, c.y + dy);
+      if (n && c.walls[w] && rng() < 0.07) { c.walls[w] = false; n.walls[ow] = false; }
+    }
+  }
+  for (const c of cells) c.seen = false;
+  return { cols, rows, cells, at };
+}
+// BFS shortest path (list of cells) or null. Used for exit placement,
+// shift safety, and screenshot staging.
+function bfsPath(maze, sx, sy, tx, ty) {
+  const key = (x, y) => y * maze.cols + x;
+  const prev = new Map([[key(sx, sy), null]]);
+  const queue = [[sx, sy]];
+  const DIRS = [[0, -1, 0], [1, 0, 1], [0, 1, 2], [-1, 0, 3]];
+  while (queue.length) {
+    const [x, y] = queue.shift();
+    if (x === tx && y === ty) {
+      const path = []; let k = key(x, y);
+      while (k !== null) { path.push([k % maze.cols, (k / maze.cols) | 0]); k = prev.get(k); }
+      return path.reverse();
+    }
+    const c = maze.at(x, y);
+    for (const [dx, dy, w] of DIRS) {
+      if (c.walls[w]) continue;
+      const nx = x + dx, ny = y + dy;
+      if (!prev.has(key(nx, ny))) { prev.set(key(nx, ny), key(x, y)); queue.push([nx, ny]); }
+    }
+  }
+  return null;
+}
+function farthestCell(maze, sx, sy) {
+  // exit = the cell with the longest shortest-path from the start
+  const dist = new Map([[sy * maze.cols + sx, 0]]);
+  const queue = [[sx, sy]]; let best = [sx, sy], bestD = 0;
+  const DIRS = [[0, -1, 0], [1, 0, 1], [0, 1, 2], [-1, 0, 3]];
+  while (queue.length) {
+    const [x, y] = queue.shift();
+    const d = dist.get(y * maze.cols + x);
+    if (d > bestD) { bestD = d; best = [x, y]; }
+    const c = maze.at(x, y);
+    for (const [dx, dy, w] of DIRS) {
+      if (c.walls[w]) continue;
+      const nx = x + dx, ny = y + dy, k = ny * maze.cols + nx;
+      if (!dist.has(k)) { dist.set(k, d + 1); queue.push([nx, ny]); }
+    }
+  }
+  return best;
+}
+
+// ---------- game state ----------
+const state = {
+  mode: "start",            // start | playing | paused | won
+  level: 1,
+  maze: null, cols: 0, rows: 0,
+  start: [0, 0], exit: [0, 0],
+  player: { x: 0.5, y: 0.5, r: 0.30, face: -Math.PI / 2, moving: false, bob: 0 },
+  cellOfPlayer: [0, 0],
+  light: 3.45,              // lamp radius in cells
+  shiftInterval: 8, shiftT: 8, shifts: 0,
+  lastShift: null,          // {x,y,dir,opened,age} for the highlight
+  shake: 0,
+  time: 0, timerOn: false, steps: 0,
+  explored: new Set(), exploredCount: 0,
+  best: {},                 // level -> best seconds (localStorage)
+  message: "", messageT: 0,
+  flicker: 1,
+};
+try { state.best = JSON.parse(localStorage.getItem("wick-best") || "{}"); } catch (e) { state.best = {}; }
+
+function levelSpec(level) {
+  return {
+    cols: Math.min(35, 13 + 2 * level),
+    rows: Math.min(25, 9 + 2 * level),
+    light: Math.max(2.4, 3.6 - 0.15 * level),
+    shift: Math.max(4, 9 - level),
+  };
+}
+function setupLevel(level) {
+  const spec = levelSpec(level);
+  const rng = mulberry32(BASE_SEED * 100003 + level * 9176);
+  state.level = level;
+  state.maze = generateMaze(spec.cols, spec.rows, rng);
+  state.cols = spec.cols; state.rows = spec.rows;
+  state.light = spec.light;
+  state.shiftInterval = spec.shift; state.shiftT = spec.shift;
+  state.start = [0, spec.rows - 1];
+  state.exit = farthestCell(state.maze, state.start[0], state.start[1]);
+  state.player.x = state.start[0] + 0.5;
+  state.player.y = state.start[1] + 0.5;
+  state.player.face = -Math.PI / 2;
+  state.cellOfPlayer = [...state.start];
+  state.time = 0; state.timerOn = false; state.steps = 0; state.shifts = 0;
+  state.lastShift = null; state.shake = 0;
+  state.explored = new Set();
+  markExplored();
+  Sound.tension = 0;
+}
+function markExplored() {
+  const px = state.player.x, py = state.player.y, r = state.light * 0.92;
+  const x0 = Math.max(0, Math.floor(px - r)), x1 = Math.min(state.cols - 1, Math.floor(px + r));
+  const y0 = Math.max(0, Math.floor(py - r)), y1 = Math.min(state.rows - 1, Math.floor(py + r));
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const dx = x + 0.5 - px, dy = y + 0.5 - py;
+    if (dx * dx + dy * dy <= r * r) state.explored.add(y * state.cols + x);
+  }
+  state.exploredCount = state.explored.size;
+}
+// ---------- sound: everything generated, no files ----------
+// Phone speakers cannot reproduce sub-bass, so every layer carries an
+// audible partial in the 100-1000 Hz band. The context is created and
+// resumed inside a real user gesture (global capture listeners), with a
+// 1-sample silent buffer for iOS, and retried on every gesture until it
+// reports "running" — the fix for silent first taps on phones.
+const Sound = {
+  ctx: null, master: null, muted: false, music: false, tension: 0,
+  nextBeat: 0, nextBell: 0, schedTimer: 0,
+  unlock() {
+    if (this.muted) return;
+    try {
+      if (!this.ctx) {
+        const AC = window.AudioContext || window.webkitAudioContext;
+        if (!AC) return;
+        this.ctx = new AC();
+        const comp = this.ctx.createDynamicsCompressor();
+        comp.threshold.value = -18; comp.ratio.value = 6;
+        this.master = this.ctx.createGain(); this.master.gain.value = 0.95;
+        this.master.connect(comp); comp.connect(this.ctx.destination);
+        const silent = this.ctx.createBufferSource();
+        silent.buffer = this.ctx.createBuffer(1, 1, 22050);
+        silent.connect(this.ctx.destination); silent.start(0);
+        this.startMusic();
+      }
+      if (this.ctx.state !== "running") this.ctx.resume();
+    } catch (e) { /* audio is optional, never break the game */ }
+  },
+  startMusic() {
+    const ctx = this.ctx, t = ctx.currentTime;
+    // drone bed: A1 + detuned twin + E2 + A2 + E3 partial (the top two
+    // are what a phone speaker actually lets you hear)
+    const bedGain = ctx.createGain(); bedGain.gain.value = 0;
+    bedGain.gain.linearRampToValueAtTime(0.055, t + 2.5);
+    const bedFilter = ctx.createBiquadFilter();
+    bedFilter.type = "lowpass"; bedFilter.frequency.value = 420;
+    bedGain.connect(bedFilter); bedFilter.connect(this.master);
+    for (const [freq, type, g] of [[55, "sine", 0.5], [55.4, "sine", 0.4],
+        [82.4, "sine", 0.32], [110, "triangle", 0.30], [164.8, "sine", 0.13]]) {
+      const o = ctx.createOscillator(), og = ctx.createGain();
+      o.type = type; o.frequency.value = freq; og.gain.value = g;
+      o.connect(og); og.connect(bedGain); o.start();
+    }
+    const lfo = ctx.createOscillator(), lfoG = ctx.createGain();
+    lfo.frequency.value = 0.05; lfoG.gain.value = 0.014;
+    lfo.connect(lfoG); lfoG.connect(bedGain.gain); lfo.start();
+    // wandering wind: looped pink-ish noise through a roaming bandpass
+    const noise = this.noiseBuffer(4);
+    const wind = ctx.createBufferSource(); wind.buffer = noise; wind.loop = true;
+    const bp = ctx.createBiquadFilter(); bp.type = "bandpass"; bp.frequency.value = 480; bp.Q.value = 6;
+    const windG = ctx.createGain(); windG.gain.value = 0.012;
+    wind.connect(bp); bp.connect(windG); windG.connect(this.master); wind.start();
+    const wLfo = ctx.createOscillator(), wLfoG = ctx.createGain();
+    wLfo.frequency.value = 0.037; wLfoG.gain.value = 190;
+    wLfo.connect(wLfoG); wLfoG.connect(bp.frequency); wLfo.start();
+    const wLfo2 = ctx.createOscillator(), wLfo2G = ctx.createGain();
+    wLfo2.frequency.value = 0.061; wLfo2G.gain.value = 0.006;
+    wLfo2.connect(wLfo2G); wLfo2G.connect(windG.gain); wLfo2.start();
+    // echo send for the dread bells
+    this.echo = ctx.createDelay(1); this.echo.delayTime.value = 0.42;
+    const fb = ctx.createGain(); fb.gain.value = 0.38;
+    const echoLp = ctx.createBiquadFilter(); echoLp.type = "lowpass"; echoLp.frequency.value = 1400;
+    const echoOut = ctx.createGain(); echoOut.gain.value = 0.5;
+    this.echo.connect(echoLp); echoLp.connect(fb); fb.connect(this.echo);
+    echoLp.connect(echoOut); echoOut.connect(this.master);
+    this.music = true;
+    this.nextBeat = t + 0.6; this.nextBell = t + 4 + Math.random() * 6;
+    this.schedTimer = setInterval(() => this.schedule(), 110);
+  },
+  noiseBuffer(seconds) {
+    const ctx = this.ctx, buf = ctx.createBuffer(1, ctx.sampleRate * seconds, ctx.sampleRate);
+    const d = buf.getChannelData(0); let last = 0;
+    for (let i = 0; i < d.length; i++) {           // pink-ish: leaky integrator
+      const white = Math.random() * 2 - 1;
+      last = last * 0.96 + white * 0.04; d[i] = last * 3.2;
+    }
+    return buf;
+  },
+  schedule() {
+    if (!this.ctx || this.ctx.state !== "running" || this.muted) return;
+    const now = this.ctx.currentTime;
+    if (this.nextBeat < now - 0.5) this.nextBeat = now + 0.1;   // resync after suspend
+    if (this.nextBell < now - 0.5) this.nextBell = now + 3;
+    // heartbeat: only while playing; quickens as the next shift nears
+    if (state.mode === "playing" && this.nextBeat < now + 0.35) {
+      const ten = Math.max(0, Math.min(1, this.tension));
+      this.thump(this.nextBeat, 0.16 + 0.20 * ten);
+      this.thump(this.nextBeat + 0.16, (0.16 + 0.20 * ten) * 0.62);
+      this.nextBeat += 1.18 - 0.62 * ten;
+    } else if (state.mode !== "playing") {
+      this.nextBeat = Math.max(this.nextBeat, now + 0.3);
+    }
+    // rare dissonant bell: A-minor coloured with minor 2nd / tritone
+    if (this.nextBell < now + 0.35) {
+      const notes = [220, 233.1, 261.6, 311.1, 329.6, 174.6];
+      const f = notes[(Math.random() * notes.length) | 0];
+      this.bell(this.nextBell, f, 0.055);
+      if (Math.random() < 0.4)
+        this.bell(this.nextBell + 0.28, f * (Math.random() < 0.5 ? 1.0595 : 1.4142), 0.034);
+      this.nextBell = now + 6 + Math.random() * 8;
+    }
+  },
+  thump(t, amp) {
+    const ctx = this.ctx, o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = "sine"; o.frequency.setValueAtTime(96, t);
+    o.frequency.exponentialRampToValueAtTime(52, t + 0.13);
+    g.gain.setValueAtTime(amp, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + 0.16);
+    o.connect(g); g.connect(this.master); o.start(t); o.stop(t + 0.2);
+    // chest-click transient so small speakers register the beat
+    const n = ctx.createBufferSource(); n.buffer = this.noiseBuffer(0.05);
+    const bp = ctx.createBiquadFilter(); bp.type = "bandpass"; bp.frequency.value = 900; bp.Q.value = 1.2;
+    const ng = ctx.createGain(); ng.gain.setValueAtTime(amp * 0.35, t);
+    ng.gain.exponentialRampToValueAtTime(0.001, t + 0.05);
+    n.connect(bp); bp.connect(ng); ng.connect(this.master); n.start(t);
+  },
+  bell(t, freq, amp) {
+    const ctx = this.ctx, o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = "triangle"; o.frequency.value = freq;
+    g.gain.setValueAtTime(amp, t);
+    g.gain.exponentialRampToValueAtTime(0.0008, t + 3.2);
+    o.connect(g); g.connect(this.master); g.connect(this.echo);
+    o.start(t); o.stop(t + 3.4);
+  },
+  tone(freqA, freqB, dur, amp, type) {
+    if (!this.ctx || this.muted || this.ctx.state !== "running") return;
+    const ctx = this.ctx, t = ctx.currentTime;
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.type = type || "sine"; o.frequency.setValueAtTime(freqA, t);
+    o.frequency.exponentialRampToValueAtTime(Math.max(20, freqB), t + dur);
+    g.gain.setValueAtTime(amp, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    o.connect(g); g.connect(this.master); o.start(t); o.stop(t + dur + 0.05);
+  },
+  noiseHit(dur, filterType, freq, amp) {
+    if (!this.ctx || this.muted || this.ctx.state !== "running") return;
+    const ctx = this.ctx, t = ctx.currentTime;
+    const n = ctx.createBufferSource(); n.buffer = this.noiseBuffer(dur + 0.05);
+    const f = ctx.createBiquadFilter(); f.type = filterType; f.frequency.value = freq;
+    const g = ctx.createGain(); g.gain.setValueAtTime(amp, t);
+    g.gain.exponentialRampToValueAtTime(0.001, t + dur);
+    n.connect(f); f.connect(g); g.connect(this.master); n.start(t);
+  },
+  step(alt) { this.noiseHit(0.09, "bandpass", alt ? 950 : 760, 0.11); this.tone(140, 90, 0.09, 0.05); },
+  bump() { this.tone(150, 80, 0.14, 0.16, "triangle"); this.noiseHit(0.1, "lowpass", 500, 0.1); },
+  rumble() { this.noiseHit(0.9, "lowpass", 320, 0.38); this.tone(64, 40, 0.9, 0.22); },
+  warn() { this.tone(740, 740, 0.07, 0.07, "square"); setTimeout(() => this.tone(740, 740, 0.07, 0.05, "square"), 140); },
+  click() { this.tone(520, 430, 0.08, 0.09, "triangle"); },
+  chime() { [523.3, 659.3, 784].forEach((f, i) =>
+    setTimeout(() => this.tone(f, f, 0.7, [0.16, 0.13, 0.07][i], "triangle"), i * 130)); },
+  toggleMute() {
+    this.muted = !this.muted;
+    if (this.master) this.master.gain.value = this.muted ? 0 : 0.95;
+    if (!this.muted) this.unlock();
+    return this.muted;
+  },
+};
+for (const ev of ["pointerdown", "touchstart", "click", "keydown"])
+  window.addEventListener(ev, () => Sound.unlock(), { capture: true, passive: true });
+document.addEventListener("visibilitychange", () => {
+  if (!document.hidden && Sound.ctx && Sound.ctx.state !== "running") Sound.ctx.resume();
+});
+// ---------- input ----------
+const keys = new Set();
+let pointer = null;        // {x,y,id,down,sx,sy} in screen px
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+let view = { w: 0, h: 0, dpr: 1, cell: 48, ox: 0, oy: 0 };
+function resize() {
+  view.dpr = Math.min(2, window.devicePixelRatio || 1);
+  view.w = window.innerWidth; view.h = window.innerHeight;
+  canvas.width = view.w * view.dpr; canvas.height = view.h * view.dpr;
+  canvas.style.width = view.w + "px"; canvas.style.height = view.h + "px";
+}
+window.addEventListener("resize", resize); resize();
+
+window.addEventListener("keydown", (e) => {
+  const k = e.key.toLowerCase();
+  if (["arrowup", "arrowdown", "arrowleft", "arrowright", " "].includes(k)) e.preventDefault();
+  keys.add(k);
+  if (k === "enter" || k === " ") {
+    if (state.mode === "start") startGame();
+    else if (state.mode === "won") nextLevel();
+  }
+  if (k === "p" || k === "escape") togglePause();
+  if (k === "r" && (state.mode === "playing" || state.mode === "paused")) restartLevel();
+  if (k === "m") setSoundLabel(Sound.toggleMute());
+  if (k === "f") {
+    if (document.fullscreenElement) document.exitFullscreen();
+    else document.documentElement.requestFullscreen().catch(() => {});
+  }
+});
+window.addEventListener("keyup", (e) => keys.delete(e.key.toLowerCase()));
+canvas.addEventListener("pointerdown", (e) => {
+  pointer = { x: e.clientX, y: e.clientY, sx: e.clientX, sy: e.clientY, id: e.pointerId, touch: e.pointerType === "touch" };
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener("pointermove", (e) => {
+  if (pointer && e.pointerId === pointer.id) { pointer.x = e.clientX; pointer.y = e.clientY; }
+});
+const endPointer = (e) => { if (pointer && e.pointerId === pointer.id) pointer = null; };
+canvas.addEventListener("pointerup", endPointer);
+canvas.addEventListener("pointercancel", endPointer);
+
+const btnStart = document.getElementById("btn-start");
+const btnNext = document.getElementById("btn-next");
+const btnSound = document.getElementById("btn-sound");
+const btnPause = document.getElementById("btn-pause");
+function setSoundLabel(muted) { btnSound.textContent = muted ? "SOUND OFF" : "SOUND ON"; }
+btnSound.addEventListener("click", () => setSoundLabel(Sound.toggleMute()));
+btnPause.addEventListener("click", () => togglePause());
+btnStart.addEventListener("click", () => startGame());
+btnNext.addEventListener("click", () => nextLevel());
+function syncButtons() {
+  btnStart.style.display = state.mode === "start" ? "block" : "none";
+  btnNext.style.display = state.mode === "won" ? "block" : "none";
+  btnPause.textContent = state.mode === "paused" ? "RESUME" : "PAUSE";
+  btnPause.style.display = (state.mode === "playing" || state.mode === "paused") ? "block" : "none";
+}
+function startGame() {
+  if (state.mode !== "start") return;
+  state.mode = "playing"; Sound.click(); syncButtons();
+  showMessage("find the gold door — the walls move");
+}
+function nextLevel() {
+  setupLevel(state.level + 1);
+  state.mode = "playing"; Sound.click(); syncButtons();
+  showMessage("level " + state.level + " — the light shrinks");
+}
+function restartLevel() {
+  setupLevel(state.level);
+  state.mode = "playing"; syncButtons();
+  showMessage("the maze forgets you. again.");
+}
+function togglePause() {
+  if (state.mode === "playing") { state.mode = "paused"; Sound.tension = 0; }
+  else if (state.mode === "paused") state.mode = "playing";
+  else return;
+  Sound.click(); syncButtons();
+}
+function showMessage(text) { state.message = text; state.messageT = 3.2; }
+
+// ---------- shifting walls ----------
+// One interior wall toggles per interval. A candidate is accepted only if
+// the maze stays solvable both from the start and from the player's cell,
+// and it is never a wall of the player's own cell (no crushing, no trap).
+function shiftWall(forceNearPlayer) {
+  const rng = Math.random;
+  const pcx = Math.floor(state.player.x), pcy = Math.floor(state.player.y);
+  for (let attempt = 0; attempt < 90; attempt++) {
+    let x, y;
+    if (forceNearPlayer && attempt < 60) {
+      x = pcx + ((rng() * 5) | 0) - 2; y = pcy + ((rng() * 5) | 0) - 2;
+    } else { x = (rng() * state.cols) | 0; y = (rng() * state.rows) | 0; }
+    const dir = rng() < 0.5 ? 1 : 2;                 // E or S wall of (x,y)
+    const nx = x + (dir === 1 ? 1 : 0), ny = y + (dir === 2 ? 1 : 0);
+    const a = state.maze.at(x, y), b = state.maze.at(nx, ny);
+    if (!a || !b) continue;
+    if ((x === pcx && y === pcy) || (nx === pcx && ny === pcy)) continue;
+    const opp = dir === 1 ? 3 : 0;
+    const was = a.walls[dir];
+    a.walls[dir] = !was; b.walls[opp] = !was;
+    const ok = bfsPath(state.maze, state.start[0], state.start[1], state.exit[0], state.exit[1])
+            && bfsPath(state.maze, pcx, pcy, state.exit[0], state.exit[1]);
+    if (ok) {
+      state.lastShift = { x, y, dir, opened: was, age: 0 };
+      state.shifts++;
+      state.shake = Math.min(1, state.shake + 0.55);
+      Sound.rumble();
+      showMessage(was ? "a wall grinds open somewhere" : "a wall grinds shut somewhere");
+      return true;
+    }
+    a.walls[dir] = was; b.walls[opp] = was;          // revert, try another
+  }
+  return false;
+}
+
+// ---------- movement & collision ----------
+// Walls are line segments on cell edges; the player is a circle pushed
+// out of every nearby segment. That gives smooth sliding along stone.
+function wallSegmentsNear(px, py) {
+  const segs = [];
+  const x0 = Math.max(0, Math.floor(px) - 1), x1 = Math.min(state.cols - 1, Math.floor(px) + 1);
+  const y0 = Math.max(0, Math.floor(py) - 1), y1 = Math.min(state.rows - 1, Math.floor(py) + 1);
+  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+    const c = state.maze.at(x, y);
+    if (c.walls[0]) segs.push([x, y, x + 1, y]);
+    if (c.walls[3]) segs.push([x, y, x, y + 1]);
+    if (x === state.cols - 1 && c.walls[1]) segs.push([x + 1, y, x + 1, y + 1]);
+    if (y === state.rows - 1 && c.walls[2]) segs.push([x, y + 1, x + 1, y + 1]);
+  }
+  return segs;
+}
+function collide(p) {
+  for (const [ax, ay, bx, by] of wallSegmentsNear(p.x, p.y)) {
+    const abx = bx - ax, aby = by - ay;
+    const len2 = abx * abx + aby * aby;
+    let t = len2 ? ((p.x - ax) * abx + (p.y - ay) * aby) / len2 : 0;
+    t = Math.max(0, Math.min(1, t));
+    const cx = ax + abx * t, cy = ay + aby * t;
+    let dx = p.x - cx, dy = p.y - cy;
+    const d2 = dx * dx + dy * dy, min = p.r + 0.055;   // wall half-thickness
+    if (d2 < min * min) {
+      const d = Math.sqrt(d2) || 0.0001;
+      if (d < 0.0002) { dx = -aby; dy = abx; }
+      p.x = cx + (dx / d) * min; p.y = cy + (dy / d) * min;
+      p.hitWall = true;
+    }
+  }
+}
+let stepAlt = false, stepAcc = 0, bumpCooldown = 0, warned = false;
+function update(dt) {
+  state.flicker = 0.94 + 0.06 * Math.sin(performance.now() * 0.011)
+                + 0.03 * Math.sin(performance.now() * 0.047);
+  if (state.messageT > 0) state.messageT -= dt;
+  if (state.lastShift) state.lastShift.age += dt;
+  state.shake = Math.max(0, state.shake - dt * 1.6);
+  if (state.mode !== "playing") return;
+
+  // desired direction: keys, else mouse hold (walk toward cursor),
+  // else touch drag (virtual joystick from the touch start point)
+  let dx = 0, dy = 0;
+  if (keys.has("a") || keys.has("arrowleft")) dx -= 1;
+  if (keys.has("d") || keys.has("arrowright")) dx += 1;
+  if (keys.has("w") || keys.has("arrowup")) dy -= 1;
+  if (keys.has("s") || keys.has("arrowdown")) dy += 1;
+  if (!dx && !dy && pointer) {
+    const p = playerScreen();
+    const vx = pointer.touch ? pointer.x - pointer.sx : pointer.x - p.x;
+    const vy = pointer.touch ? pointer.y - pointer.sy : pointer.y - p.y;
+    const dead = pointer.touch ? 14 : 26, len = Math.hypot(vx, vy);
+    if (len > dead) { dx = vx / len; dy = vy / len; }
+  }
+  const p = state.player;
+  p.moving = !!(dx || dy);
+  if (p.moving) {
+    const len = Math.hypot(dx, dy); dx /= len; dy /= len;
+    p.face = Math.atan2(dy, dx);
+    if (!state.timerOn) state.timerOn = true;
+    const speed = 4.2;                               // cells per second
+    const steps = 3;                                 // sub-step: no tunnelling
+    p.hitWall = false;
+    for (let i = 0; i < steps; i++) {
+      p.x += dx * speed * dt / steps;
+      p.y += dy * speed * dt / steps;
+      collide(p); collide(p);
+    }
+    p.bob += dt * 9;
+    stepAcc += speed * dt;
+    if (stepAcc > 0.62) { stepAcc = 0; stepAlt = !stepAlt; Sound.step(stepAlt); }
+    if (p.hitWall && bumpCooldown <= 0) { Sound.bump(); bumpCooldown = 0.45; }
+  }
+  bumpCooldown = Math.max(0, bumpCooldown - dt);
+  p.x = Math.max(p.r, Math.min(state.cols - p.r, p.x));
+  p.y = Math.max(p.r, Math.min(state.rows - p.r, p.y));
+
+  const cell = [Math.floor(p.x), Math.floor(p.y)];
+  if (cell[0] !== state.cellOfPlayer[0] || cell[1] !== state.cellOfPlayer[1]) {
+    state.cellOfPlayer = cell; state.steps++;
+  }
+  markExplored();
+  if (state.timerOn) state.time += dt;
+
+  // the walls move on their own clock
+  state.shiftT -= dt;
+  Sound.tension = 1 - Math.max(0, state.shiftT) / state.shiftInterval;
+  if (state.shiftT <= 1.0 && !warned) { warned = true; Sound.warn(); }
+  if (state.shiftT <= 0) {
+    shiftWall(false);
+    state.shiftT = state.shiftInterval;
+    warned = false;
+  }
+
+  // reached the door?
+  const ex = state.exit[0] + 0.5, ey = state.exit[1] + 0.5;
+  if (Math.hypot(p.x - ex, p.y - ey) < 0.48) winLevel();
+}
+function winLevel() {
+  state.mode = "won"; Sound.tension = 0; Sound.chime();
+  const prev = state.best[state.level];
+  if (!prev || state.time < prev) {
+    state.best[state.level] = state.time;
+    try { localStorage.setItem("wick-best", JSON.stringify(state.best)); } catch (e) {}
+  }
+  syncButtons();
+}
+function fmtTime(s) {
+  const m = Math.floor(s / 60), sec = s - m * 60;
+  return m + ":" + (sec < 10 ? "0" : "") + sec.toFixed(1);
+}
+// ---------- rendering ----------
+// Palette from the thing itself: ink darkness, warm lamp light, cold
+// stone, a rust-red cloak, one pale-gold door. The only glow in the
+// game belongs to the exit; the only gradient is the lamp falloff.
+const COL = {
+  ink: "#06070c", floor: "#23202a", floorAlt: "#26232f",
+  stone: "#4a4457", stoneHi: "#6a6280", stoneDark: "#322e3f",
+  cloak: "#9c3a2e", cloakDark: "#6e271e", skin: "#d9b48c",
+  gold: "#e8c877", goldBright: "#f7e3a1", parchment: "#e8dfc9",
+  dim: "#9a8f74", amber: "#d99a3d", danger: "#c4503c",
+};
+function computeView() {
+  const fit = Math.min(view.w / (state.cols + 1.2), view.h / (state.rows + 2.4));
+  const play = view.w < 640 ? view.w / 9.5 : Math.min(56, view.h / 13.5);
+  const cell = (state.mode === "start" || state.mode === "won") ? fit : Math.max(fit, play);
+  view.cell = cell;
+  let cx = state.cols / 2, cy = state.rows / 2;
+  if (state.mode === "playing" || state.mode === "paused") { cx = state.player.x; cy = state.player.y; }
+  // clamp so the maze edge does not drift far into the black
+  const halfW = view.w / cell / 2, halfH = view.h / cell / 2;
+  if (state.cols > halfW * 2) cx = Math.max(halfW - 0.6, Math.min(state.cols - halfW + 0.6, cx));
+  else cx = state.cols / 2;
+  if (state.rows > halfH * 2) cy = Math.max(halfH - 0.6, Math.min(state.rows - halfH + 0.6, cy));
+  else cy = state.rows / 2;
+  const sh = state.shake * state.shake * 7;
+  view.ox = view.w / 2 - cx * cell + (Math.random() - 0.5) * sh;
+  view.oy = view.h / 2 - cy * cell + (Math.random() - 0.5) * sh;
+}
+function playerScreen() {
+  return { x: view.ox + state.player.x * view.cell, y: view.oy + state.player.y * view.cell };
+}
+const darkCanvas = document.createElement("canvas");
+function drawScene() {
+  const cell = view.cell, ox = view.ox, oy = view.oy;
+  ctx.fillStyle = COL.ink; ctx.fillRect(0, 0, view.w, view.h);
+  // floor: chequered stone slabs with seeded stains
+  const stain = mulberry32(BASE_SEED + state.level);
+  const stains = [];
+  for (let i = 0; i < 90; i++) stains.push([stain() * state.cols, stain() * state.rows, 0.12 + stain() * 0.38]);
+  for (let y = 0; y < state.rows; y++) for (let x = 0; x < state.cols; x++) {
+    ctx.fillStyle = (x + y) % 2 ? COL.floor : COL.floorAlt;
+    ctx.fillRect(ox + x * cell, oy + y * cell, cell + 1, cell + 1);
+  }
+  ctx.fillStyle = "rgba(10,9,14,0.20)";
+  for (const [sx, sy, sr] of stains) {
+    ctx.beginPath(); ctx.ellipse(ox + sx * cell, oy + sy * cell, sr * cell, sr * cell * 0.6, sx, 0, 7); ctx.fill();
+  }
+  // start marker: a worn ring where you woke up
+  ctx.strokeStyle = "rgba(232,223,201,0.28)"; ctx.lineWidth = Math.max(1.5, cell * 0.045);
+  ctx.beginPath();
+  ctx.arc(ox + (state.start[0] + 0.5) * cell, oy + (state.start[1] + 0.5) * cell, cell * 0.30, 0, 7);
+  ctx.stroke();
+  drawExit(cell, ox, oy);
+  // walls: thick stone segments with a lit top edge
+  ctx.lineCap = "square";
+  const thick = Math.max(4, cell * 0.16);
+  for (let pass = 0; pass < 2; pass++) {
+    ctx.strokeStyle = pass === 0 ? COL.stoneDark : COL.stone;
+    ctx.lineWidth = pass === 0 ? thick + 3 : thick;
+    ctx.beginPath();
+    for (let y = 0; y < state.rows; y++) for (let x = 0; x < state.cols; x++) {
+      const c = state.maze.at(x, y);
+      if (c.walls[0]) { ctx.moveTo(ox + x * cell, oy + y * cell); ctx.lineTo(ox + (x + 1) * cell, oy + y * cell); }
+      if (c.walls[3]) { ctx.moveTo(ox + x * cell, oy + y * cell); ctx.lineTo(ox + x * cell, oy + (y + 1) * cell); }
+      if (x === state.cols - 1 && c.walls[1]) { ctx.moveTo(ox + (x + 1) * cell, oy + y * cell); ctx.lineTo(ox + (x + 1) * cell, oy + (y + 1) * cell); }
+      if (y === state.rows - 1 && c.walls[2]) { ctx.moveTo(ox + x * cell, oy + (y + 1) * cell); ctx.lineTo(ox + (x + 1) * cell, oy + (y + 1) * cell); }
+    }
+    ctx.stroke();
+  }
+  // posts at wall junctions
+  ctx.fillStyle = COL.stoneHi;
+  for (let y = 0; y <= state.rows; y++) for (let x = 0; x <= state.cols; x++) {
+    ctx.fillRect(ox + x * cell - thick * 0.32, oy + y * cell - thick * 0.32, thick * 0.64, thick * 0.64);
+  }
+  drawShiftHighlight(cell, ox, oy);
+  drawPlayer(cell, ox, oy);
+}
+function drawExit(cell, ox, oy) {
+  const ex = ox + (state.exit[0] + 0.5) * cell, ey = oy + (state.exit[1] + 0.5) * cell;
+  const w = cell * 0.56, h = cell * 0.78;
+  // the door itself: pale gold, arched, light spilling under it
+  ctx.fillStyle = COL.gold;
+  ctx.beginPath();
+  ctx.moveTo(ex - w / 2, ey + h / 2);
+  ctx.lineTo(ex - w / 2, ey - h / 2 + w / 2);
+  ctx.arc(ex, ey - h / 2 + w / 2, w / 2, Math.PI, 0);
+  ctx.lineTo(ex + w / 2, ey + h / 2);
+  ctx.closePath(); ctx.fill();
+  ctx.fillStyle = COL.goldBright;
+  ctx.fillRect(ex - w * 0.36, ey - h * 0.28, w * 0.72, h * 0.72);
+  ctx.fillStyle = "#7a5c22";
+  ctx.beginPath(); ctx.arc(ex + w * 0.24, ey + h * 0.05, Math.max(2, cell * 0.05), 0, 7); ctx.fill();
+  ctx.strokeStyle = "rgba(122,92,34,0.85)"; ctx.lineWidth = Math.max(1.5, cell * 0.04);
+  ctx.beginPath(); ctx.moveTo(ex, ey - h / 2 + 2); ctx.lineTo(ex, ey + h / 2); ctx.stroke();
+}
+function drawShiftHighlight(cell, ox, oy) {
+  const s = state.lastShift;
+  if (!s || s.age > 2.6) return;
+  const fade = Math.max(0, 1 - s.age / 2.6);
+  const pulse = 0.65 + 0.35 * Math.sin(s.age * 14);
+  ctx.strokeStyle = "rgba(217,154,61," + (fade * pulse).toFixed(3) + ")";
+  ctx.lineWidth = Math.max(5, cell * 0.22); ctx.lineCap = "round";
+  ctx.beginPath();
+  if (s.dir === 1) { ctx.moveTo(ox + (s.x + 1) * cell, oy + s.y * cell); ctx.lineTo(ox + (s.x + 1) * cell, oy + (s.y + 1) * cell); }
+  else { ctx.moveTo(ox + s.x * cell, oy + (s.y + 1) * cell); ctx.lineTo(ox + (s.x + 1) * cell, oy + (s.y + 1) * cell); }
+  ctx.stroke();
+  // label the event so a still frame explains itself
+  ctx.fillStyle = "rgba(247,227,161," + fade.toFixed(3) + ")";
+  ctx.font = "bold " + Math.max(11, cell * 0.30) + "px 'Courier New', monospace";
+  ctx.textAlign = "center";
+  const lx = ox + (s.x + (s.dir === 1 ? 1 : 0.5)) * cell;
+  const ly = oy + (s.y + (s.dir === 1 ? 0.5 : 1)) * cell - cell * 0.42;
+  ctx.fillText(s.opened ? "WALL OPENED" : "WALL CLOSED", lx, ly);
+}
+function drawPlayer(cell, ox, oy) {
+  const p = state.player;
+  const px = ox + p.x * cell, py = oy + p.y * cell;
+  const bobY = p.moving ? Math.sin(p.bob) * cell * 0.035 : 0;
+  const r = cell * 0.30;
+  // shadow
+  ctx.fillStyle = "rgba(0,0,0,0.45)";
+  ctx.beginPath(); ctx.ellipse(px, py + r * 0.85, r * 0.9, r * 0.38, 0, 0, 7); ctx.fill();
+  // cloak: a rust-red bell that leans into the walk
+  const lean = p.moving ? cell * 0.05 : 0;
+  const lx = Math.cos(p.face) * lean, ly = Math.sin(p.face) * lean;
+  ctx.fillStyle = COL.cloak;
+  ctx.beginPath();
+  ctx.moveTo(px + lx, py - r * 1.25 + bobY + ly);
+  ctx.quadraticCurveTo(px + r * 1.05, py - r * 0.1 + bobY, px + r * 0.92, py + r * 0.95 + bobY);
+  ctx.quadraticCurveTo(px, py + r * 1.18 + bobY, px - r * 0.92, py + r * 0.95 + bobY);
+  ctx.quadraticCurveTo(px - r * 1.05, py - r * 0.1 + bobY, px + lx, py - r * 1.25 + bobY + ly);
+  ctx.fill();
+  ctx.fillStyle = COL.cloakDark;
+  ctx.beginPath();
+  ctx.ellipse(px, py + r * 0.72 + bobY, r * 0.8, r * 0.34, 0, 0, Math.PI); ctx.fill();
+  // hood + face turned toward travel
+  const hx = px + lx + Math.cos(p.face) * r * 0.18, hy = py - r * 0.78 + bobY + ly + Math.sin(p.face) * r * 0.18;
+  ctx.fillStyle = COL.cloakDark;
+  ctx.beginPath(); ctx.arc(hx, hy, r * 0.62, 0, 7); ctx.fill();
+  ctx.fillStyle = COL.skin;
+  ctx.beginPath(); ctx.arc(hx + Math.cos(p.face) * r * 0.22, hy + Math.sin(p.face) * r * 0.22, r * 0.40, 0, 7); ctx.fill();
+  // the lamp in hand, ahead of the body
+  const lampX = px + Math.cos(p.face) * r * 1.35, lampY = py + Math.sin(p.face) * r * 1.35 + bobY;
+  ctx.strokeStyle = "#2b2118"; ctx.lineWidth = Math.max(2, cell * 0.05);
+  ctx.beginPath(); ctx.moveTo(px + Math.cos(p.face) * r * 0.5, py + Math.sin(p.face) * r * 0.5 + bobY);
+  ctx.lineTo(lampX, lampY); ctx.stroke();
+  ctx.fillStyle = "#3a2c1c";
+  ctx.fillRect(lampX - r * 0.30, lampY - r * 0.38, r * 0.60, r * 0.76);
+  ctx.fillStyle = "#ffd98a";
+  ctx.beginPath(); ctx.arc(lampX, lampY, r * 0.24 * state.flicker, 0, 7); ctx.fill();
+}
+function drawDarkness() {
+  const cell = view.cell, ox = view.ox, oy = view.oy;
+  if (darkCanvas.width !== canvas.width || darkCanvas.height !== canvas.height) {
+    darkCanvas.width = canvas.width; darkCanvas.height = canvas.height;
+  }
+  const d = darkCanvas.getContext("2d");
+  d.setTransform(view.dpr, 0, 0, view.dpr, 0, 0);
+  d.clearRect(0, 0, view.w, view.h);
+  d.globalCompositeOperation = "source-over";
+  d.fillStyle = state.mode === "start" ? "rgba(3,4,9,0.78)" : "rgba(3,4,9,0.965)";
+  d.fillRect(0, 0, view.w, view.h);
+  d.globalCompositeOperation = "destination-out";
+  // memory: explored cells stay dimly visible, edges softened
+  d.fillStyle = "rgba(0,0,0,0.52)";
+  d.shadowColor = "rgba(0,0,0,0.9)"; d.shadowBlur = cell * 0.55;
+  for (const k of state.explored) {
+    const x = k % state.cols, y = (k / state.cols) | 0;
+    d.fillRect(ox + x * cell + 1, oy + y * cell + 1, cell - 2, cell - 2);
+  }
+  d.shadowBlur = 0;
+  // the lamp: a hard little circle of sight with a warm falloff
+  const p = playerScreen();
+  const R = state.light * cell * state.flicker;
+  const grad = d.createRadialGradient(p.x, p.y, R * 0.12, p.x, p.y, R);
+  grad.addColorStop(0, "rgba(0,0,0,1)");
+  grad.addColorStop(0.62, "rgba(0,0,0,0.97)");
+  grad.addColorStop(0.88, "rgba(0,0,0,0.55)");
+  grad.addColorStop(1, "rgba(0,0,0,0)");
+  d.fillStyle = grad;
+  d.beginPath(); d.arc(p.x, p.y, R, 0, 7); d.fill();
+  ctx.drawImage(darkCanvas, 0, 0, view.w, view.h);
+  // warm tint inside the light
+  const warm = ctx.createRadialGradient(p.x, p.y, 0, p.x, p.y, R);
+  warm.addColorStop(0, "rgba(255,190,100,0.20)");
+  warm.addColorStop(0.7, "rgba(255,160,70,0.07)");
+  warm.addColorStop(1, "rgba(255,150,60,0)");
+  ctx.fillStyle = warm;
+  ctx.beginPath(); ctx.arc(p.x, p.y, R, 0, 7); ctx.fill();
+  // the exit's own glow, visible once you have seen its cell or near it
+  const ex = ox + (state.exit[0] + 0.5) * cell, ey = oy + (state.exit[1] + 0.5) * cell;
+  const exitSeen = state.explored.has(state.exit[1] * state.cols + state.exit[0]);
+  const exitNear = Math.hypot(state.player.x - state.exit[0] - 0.5, state.player.y - state.exit[1] - 0.5) < state.light * 1.5;
+  if (exitSeen || exitNear) {
+    const pulse = 0.85 + 0.15 * Math.sin(performance.now() * 0.004);
+    const glow = ctx.createRadialGradient(ex, ey, 0, ex, ey, cell * 1.9 * pulse);
+    glow.addColorStop(0, "rgba(247,227,161,0.55)");
+    glow.addColorStop(0.45, "rgba(232,200,119,0.20)");
+    glow.addColorStop(1, "rgba(232,200,119,0)");
+    ctx.fillStyle = glow;
+    ctx.beginPath(); ctx.arc(ex, ey, cell * 1.9 * pulse, 0, 7); ctx.fill();
+    drawExit(cell, ox, oy);
+    ctx.fillStyle = COL.goldBright;
+    ctx.font = "bold " + Math.max(11, cell * 0.30) + "px 'Courier New', monospace";
+    ctx.textAlign = "center";
+    ctx.fillText("EXIT", ex, ey - cell * 0.62);
+  }
+  drawShiftHighlight(cell, ox, oy);
+}
+function drawMinimap() {
+  // the map fills as you go: explored stone in parchment, the rest ink
+  const phone = view.w < 640;
+  const maxW = phone ? 118 : 190, maxH = phone ? 92 : 150;
+  const s = Math.min(maxW / state.cols, maxH / state.rows);
+  const w = state.cols * s, h = state.rows * s;
+  const x0 = view.w - w - 14, y0 = 96;
+  ctx.fillStyle = "rgba(8,8,13,0.82)";
+  ctx.fillRect(x0 - 7, y0 - 20, w + 14, h + 30);
+  ctx.strokeStyle = "#6b5a3e"; ctx.lineWidth = 1;
+  ctx.strokeRect(x0 - 7, y0 - 20, w + 14, h + 30);
+  ctx.fillStyle = COL.dim;
+  ctx.font = "10px 'Courier New', monospace"; ctx.textAlign = "left";
+  const pct = Math.round(100 * state.exploredCount / (state.cols * state.rows));
+  ctx.fillText("MAP " + pct + "%", x0 - 2, y0 - 8);
+  for (const k of state.explored) {
+    const x = k % state.cols, y = (k / state.cols) | 0;
+    ctx.fillStyle = "rgba(196,178,138,0.75)";
+    ctx.fillRect(x0 + x * s, y0 + y * s, Math.ceil(s), Math.ceil(s));
+  }
+  // walls of explored cells, so the map reads as a maze, not a blob
+  ctx.strokeStyle = "rgba(20,18,26,0.9)"; ctx.lineWidth = Math.max(1, s * 0.22);
+  ctx.beginPath();
+  for (const k of state.explored) {
+    const x = k % state.cols, y = (k / state.cols) | 0, c = state.maze.at(x, y);
+    if (c.walls[0]) { ctx.moveTo(x0 + x * s, y0 + y * s); ctx.lineTo(x0 + (x + 1) * s, y0 + y * s); }
+    if (c.walls[3]) { ctx.moveTo(x0 + x * s, y0 + y * s); ctx.lineTo(x0 + x * s, y0 + (y + 1) * s); }
+    if (c.walls[1]) { ctx.moveTo(x0 + (x + 1) * s, y0 + y * s); ctx.lineTo(x0 + (x + 1) * s, y0 + (y + 1) * s); }
+    if (c.walls[2]) { ctx.moveTo(x0 + x * s, y0 + (y + 1) * s); ctx.lineTo(x0 + (x + 1) * s, y0 + (y + 1) * s); }
+  }
+  ctx.stroke();
+  // exit always marked: worth finding, even before you see it
+  const ex = x0 + (state.exit[0] + 0.5) * s, ey = y0 + (state.exit[1] + 0.5) * s;
+  ctx.fillStyle = COL.gold;
+  ctx.beginPath(); ctx.arc(ex, ey, Math.max(3, s * 0.55), 0, 7); ctx.fill();
+  ctx.strokeStyle = COL.goldBright; ctx.lineWidth = 1.2;
+  ctx.beginPath(); ctx.arc(ex, ey, Math.max(5, s * 0.85), 0, 7); ctx.stroke();
+  ctx.fillStyle = COL.cloak;
+  ctx.beginPath();
+  ctx.arc(x0 + state.player.x * s, y0 + state.player.y * s, Math.max(2.6, s * 0.45), 0, 7);
+  ctx.fill();
+  ctx.strokeStyle = COL.parchment; ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.arc(x0 + state.player.x * s, y0 + state.player.y * s, Math.max(2.6, s * 0.45), 0, 7);
+  ctx.stroke();
+}
+function drawHUD() {
+  const phone = view.w < 640;
+  ctx.textAlign = "left";
+  ctx.fillStyle = "rgba(8,8,13,0.72)";
+  ctx.fillRect(12, 12, phone ? 196 : 300, 64);
+  ctx.strokeStyle = "#6b5a3e"; ctx.lineWidth = 1;
+  ctx.strokeRect(12, 12, phone ? 196 : 300, 64);
+  ctx.fillStyle = COL.parchment;
+  ctx.font = "bold " + (phone ? 15 : 19) + "px 'Courier New', monospace";
+  ctx.fillText("LEVEL " + state.level, 24, 38);
+  ctx.font = (phone ? 13 : 16) + "px 'Courier New', monospace";
+  ctx.fillStyle = COL.goldBright;
+  ctx.fillText(fmtTime(state.time), phone ? 118 : 168, 38);
+  ctx.fillStyle = COL.dim;
+  ctx.font = (phone ? 11 : 13) + "px 'Courier New', monospace";
+  ctx.fillText("steps " + state.steps + "   walls moved " + state.shifts, 24, 60);
+  // shift countdown: the bar empties, then stone grinds somewhere
+  const bw = phone ? 196 : 300, frac = Math.max(0, state.shiftT / state.shiftInterval);
+  ctx.fillStyle = "rgba(8,8,13,0.72)"; ctx.fillRect(12, 82, bw, 20);
+  ctx.strokeStyle = "#6b5a3e"; ctx.strokeRect(12, 82, bw, 20);
+  ctx.fillStyle = frac < 0.18 ? COL.danger : COL.amber;
+  ctx.fillRect(14, 84, (bw - 4) * frac, 16);
+  ctx.fillStyle = COL.parchment;
+  ctx.font = "bold 11px 'Courier New', monospace";
+  ctx.fillText("WALLS SHIFT IN " + Math.max(0, state.shiftT).toFixed(1) + "s", 20, 96);
+  if (state.messageT > 0 && state.mode === "playing") {
+    ctx.globalAlpha = Math.min(1, state.messageT / 0.8);
+    ctx.fillStyle = COL.parchment;
+    ctx.font = "italic " + (phone ? 15 : 19) + "px Georgia, serif";
+    ctx.textAlign = "center";
+    ctx.fillText(state.message, view.w / 2, view.h - 34);
+    ctx.globalAlpha = 1;
+  }
+  if (pointer && pointer.touch && state.mode === "playing") {
+    ctx.strokeStyle = "rgba(232,223,201,0.5)"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(pointer.sx, pointer.sy, 34, 0, 7); ctx.stroke();
+    const dx = pointer.x - pointer.sx, dy = pointer.y - pointer.sy;
+    const len = Math.hypot(dx, dy) || 1, cl = Math.min(len, 34);
+    ctx.fillStyle = "rgba(232,223,201,0.75)";
+    ctx.beginPath(); ctx.arc(pointer.sx + dx / len * cl, pointer.sy + dy / len * cl, 13, 0, 7); ctx.fill();
+  }
+}
+function centerText(lines, yStart, gap) {
+  ctx.textAlign = "center";
+  let y = yStart;
+  for (const [text, font, color] of lines) {
+    ctx.font = font; ctx.fillStyle = color;
+    ctx.fillText(text, view.w / 2, y); y += gap;
+  }
+  return y;
+}
+function drawOverlays() {
+  const phone = view.w < 640;
+  if (state.mode === "start") {
+    ctx.fillStyle = "rgba(4,4,8,0.55)"; ctx.fillRect(0, 0, view.w, view.h);
+    centerText([
+      ["W I C K", "bold " + (phone ? 54 : 88) + "px Georgia, serif", COL.parchment],
+      ["a maze in the dark", "italic " + (phone ? 17 : 22) + "px Georgia, serif", COL.gold],
+    ], view.h * 0.24, phone ? 40 : 58);
+    centerText([
+      ["You carry one small lamp. The walls move while you walk.", (phone ? 14 : 18) + "px Georgia, serif", COL.parchment],
+      ["Find the pale-gold door. Your map fills as you go —", (phone ? 14 : 18) + "px Georgia, serif", COL.parchment],
+      ["but every few seconds, one wall grinds somewhere new.", (phone ? 14 : 18) + "px Georgia, serif", COL.parchment],
+      ["WASD / arrows · hold mouse · drag on touch · P pause · R restart · M mute",
+        (phone ? 11 : 13) + "px 'Courier New', monospace", COL.dim],
+    ], view.h * 0.40, phone ? 24 : 30);
+    ctx.fillStyle = COL.dim; ctx.font = "11px 'Courier New', monospace"; ctx.textAlign = "center";
+    ctx.fillText("v0.1", view.w / 2, view.h - 18);
+  } else if (state.mode === "paused") {
+    ctx.fillStyle = "rgba(4,4,8,0.62)"; ctx.fillRect(0, 0, view.w, view.h);
+    centerText([
+      ["PAUSED", "bold " + (phone ? 36 : 52) + "px Georgia, serif", COL.parchment],
+      ["the dark waits with you", "italic 17px Georgia, serif", COL.dim],
+      ["P / Esc resume · R restart level", "13px 'Courier New', monospace", COL.dim],
+    ], view.h * 0.42, 44);
+  } else if (state.mode === "won") {
+    ctx.fillStyle = "rgba(4,4,8,0.58)"; ctx.fillRect(0, 0, view.w, view.h);
+    const best = state.best[state.level];
+    const isBest = best && Math.abs(best - state.time) < 0.05;
+    centerText([
+      ["LEVEL " + state.level + " CLEAR", "bold " + (phone ? 34 : 54) + "px Georgia, serif", COL.goldBright],
+      ["you found the door in " + fmtTime(state.time) + (isBest ? "  —  your best" : ""),
+        "italic " + (phone ? 16 : 20) + "px Georgia, serif", COL.parchment],
+      ["steps " + state.steps + "   ·   walls moved " + state.shifts +
+        "   ·   map " + Math.round(100 * state.exploredCount / (state.cols * state.rows)) + "%",
+        (phone ? 12 : 15) + "px 'Courier New', monospace", COL.dim],
+      ["deeper, the maze grows and the light shrinks",
+        "italic 15px Georgia, serif", COL.dim],
+    ], view.h * 0.30, phone ? 36 : 46);
+  }
+}
+function render() {
+  ctx.setTransform(view.dpr, 0, 0, view.dpr, 0, 0);
+  computeView();
+  drawScene();
+  drawDarkness();
+  if (state.mode !== "start") { drawMinimap(); drawHUD(); }
+  drawOverlays();
+}
+
+// ---------- screenshot staging (?shot=...&seed=...) ----------
+// Mirrors the kit starter's shots.json pattern: deterministic states so
+// screenshots are real renders of real play, staged along the true
+// shortest path rather than painted.
+function stageAlongPath(fraction) {
+  const path = bfsPath(state.maze, state.start[0], state.start[1], state.exit[0], state.exit[1]);
+  const upto = Math.max(1, Math.min(path.length - 1, Math.floor(path.length * fraction)));
+  for (let i = 0; i <= upto; i++) {
+    state.player.x = path[i][0] + 0.5; state.player.y = path[i][1] + 0.5;
+    if (i > 0) state.player.face = Math.atan2(path[i][1] - path[i - 1][1], path[i][0] - path[i - 1][0]);
+    markExplored();
+  }
+  state.cellOfPlayer = path[upto];
+  state.steps = upto;
+  state.time = upto * 0.46 + 1.8;
+  state.timerOn = true;
+  return path;
+}
+function stageShot() {
+  if (!SHOT) return;
+  if (SHOT === "start") { setupLevel(1); state.mode = "start"; }
+  else if (SHOT === "play") {
+    setupLevel(2); state.mode = "playing";
+    stageAlongPath(0.42);
+    state.shiftT = state.shiftInterval * 0.55; state.shifts = 2;
+    showMessage("find the gold door — the walls move");
+  } else if (SHOT === "shift") {
+    setupLevel(3); state.mode = "playing";
+    const path = stageAlongPath(0.86);
+    // stand two cells from the door so its glow is in frame, then let a
+    // wall grind shut/open beside you and freeze the highlight fresh
+    const near = path[Math.max(0, path.length - 3)];
+    state.player.x = near[0] + 0.5; state.player.y = near[1] + 0.5;
+    state.player.face = Math.atan2(state.exit[1] - near[1], state.exit[0] - near[0]);
+    markExplored();
+    for (let i = 0; i < 12 && !state.lastShift; i++) shiftWall(true);
+    if (state.lastShift) state.lastShift.age = 0.25;
+    state.shiftT = state.shiftInterval; state.shifts = 4;
+  } else if (SHOT === "deep") {
+    setupLevel(5); state.mode = "playing";
+    stageAlongPath(0.62);
+    state.shiftT = 0.8; state.shifts = 7;
+  } else if (SHOT === "win") {
+    setupLevel(2); stageAlongPath(0.97);
+    state.player.x = state.exit[0] + 0.5; state.player.y = state.exit[1] + 0.5;
+    markExplored(); state.shifts = 3;
+    winLevel();
+  }
+  syncButtons();
+}
+
+// ---------- test hooks ----------
+window.render_game_to_text = function () {
+  return JSON.stringify({
+    mode: state.mode, level: state.level,
+    cols: state.cols, rows: state.rows,
+    player: { x: +state.player.x.toFixed(2), y: +state.player.y.toFixed(2),
+              cell: state.cellOfPlayer, moving: state.player.moving },
+    start: state.start, exit: state.exit,
+    light: state.light, time: +state.time.toFixed(2), steps: state.steps,
+    shiftIn: +state.shiftT.toFixed(2), shiftInterval: state.shiftInterval,
+    shifts: state.shifts,
+    lastShift: state.lastShift ? { x: state.lastShift.x, y: state.lastShift.y,
+      dir: state.lastShift.dir, opened: state.lastShift.opened } : null,
+    explored: state.exploredCount,
+    exploredPct: Math.round(100 * state.exploredCount / (state.cols * state.rows)),
+    solvable: !!bfsPath(state.maze, Math.floor(state.player.x), Math.floor(state.player.y),
+                        state.exit[0], state.exit[1]),
+    audio: Sound.ctx ? Sound.ctx.state : "none",
+    muted: Sound.muted, music: Sound.music,
+    tension: +Sound.tension.toFixed(2),
+  });
+};
+window.advanceTime = function (ms) {
+  const steps = Math.max(1, Math.round(ms / (1000 / 60)));
+  for (let i = 0; i < steps; i++) update(1 / 60);
+  render();
+};
+
+// ---------- boot & loop ----------
+setupLevel(1);
+stageShot();
+syncButtons();
+let lastT = performance.now();
+function frame(now) {
+  const dt = Math.min(0.05, (now - lastT) / 1000);
+  lastT = now;
+  update(dt);
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+</script>
+</body></html>
