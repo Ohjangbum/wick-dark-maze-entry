@@ -1,16 +1,24 @@
-// A working best-game-01 entry (Node 22, standard library only): the game is this directory's
-// game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
-// modules, no library and no network request), and the program hands it in. It copies game/ and
-// screenshots/ from beside this file to /output and writes /output/dossier.json, the summary the
-// judge reads, with the vendored make.fun library. A starting point, not a winner: Block Dodger, a
-// plain 2D canvas game where a paddle dodges falling blocks and catches coins, with a title screen,
-// score, lives and levels, game over and restart, flat colours and no sound. Build your own game
-// (any genre, any library you vendor under game/, or none), put your 3 or 4 PNG or JPEG screenshots
-// in screenshots/ (the first by name is the cover) and run it.
+// WICK — a maze in the dark. Entry program for the make.fun best-maze-game
+// bounty (Node 22, standard library only, nothing installed, no network).
 //
-// Serve it locally with `node serve.ts`, then open http://localhost:8080.
-// Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
+// The game itself is one self-contained page, game/index.html: a lamp-lit
+// maze whose walls shift on a countdown while you walk, a corner map that
+// fills as you explore, a pale-gold exit door, and generated WebAudio
+// (drone, wind, a heartbeat that quickens before each shift). It plays
+// offline in desktop Chrome with keyboard and mouse, and by touch drag.
+//
+// This program hands the entry in: it copies game/ and screenshots/ from
+// beside this file into /output and writes /output/dossier.json — the
+// summary the judge reads — using buildDossier from the vendored kit
+// library in vendor/makefun-game.ts, unchanged. The four screenshots are
+// real renders of the game (start cover, mid-run, a wall just shifted
+// beside the glowing exit, level clear); the first by name is the cover.
+//
+// Try it locally: `node serve.ts`, then open http://localhost:8080.
+// Outside the grader, MAKEFUN_OUTPUT_DIR stands in for /output, e.g.
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts
+// Both runs of this program write identical bytes: it only copies files
+// and derives the dossier from them, with no clock or randomness.
 
 import { cpSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
 import { closeSync, lstatSync, openSync, readdirSync, readSync } from 'node:fs';
